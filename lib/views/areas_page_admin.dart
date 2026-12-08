@@ -1,5 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:soochi/dialogs/delete_dialog.dart';
 import 'package:soochi/views/assign_areas.dart';
 import 'package:soochi/views/checklist_overview.dart';
@@ -26,7 +26,7 @@ class AreasPage extends StatelessWidget {
             },
           ),
         ],
-        ),
+      ),
       body: StreamBuilder(
         stream: FirebaseFirestore.instance.collection('areas').snapshots(),
         builder: (context, AsyncSnapshot<QuerySnapshot> snapshot) {
@@ -37,9 +37,8 @@ class AreasPage extends StatelessWidget {
             return const Center(child: Text('No areas found.'));
           }
 
-          var areas = snapshot.data!.docs
-              .map((doc) => doc['name'] as String)
-              .toList();
+          var areas =
+              snapshot.data!.docs.map((doc) => doc['name'] as String).toList();
 
           return ListView.builder(
             itemCount: areas.length,
@@ -47,47 +46,59 @@ class AreasPage extends StatelessWidget {
               return ListTile(
                 title: Text(areas[index]),
                 trailing: PopupMenuButton(
-                  onSelected: (value) {
-                    if (value == 'Delete') {
-                      showDeleteConfirmationDialog(context, 'area ${areas[index]}? It would remove all the checklists associated with it. This should not be done unless absolutely necessary!').then((value) {
-                        if (value == null || !value) {
-                          return;
-
-                        }
-                        // A series of delete operations is required
-                        // If the area is deleted, all the checklists associated with it should be deleted
-                        // If the area is deleted, all the users associated with it should have their area field removed
-                        
-                        FirebaseFirestore.instance.collection("checklists").where('area', isEqualTo: areas[index]).get().then((snapshot) {
-                          for (DocumentSnapshot doc in snapshot.docs) {
-                            doc.reference.delete();
+                    onSelected: (value) {
+                      if (value == 'Delete') {
+                        showDeleteConfirmationDialog(context,
+                                'area ${areas[index]}? It would remove all the checklists associated with it. This should not be done unless absolutely necessary!')
+                            .then((value) {
+                          if (value == null || !value) {
+                            return;
                           }
-                        });
-                        FirebaseFirestore.instance.collection("users").where('area', isEqualTo: areas[index]).get().then((snapshot) {
-                          for (DocumentSnapshot doc in snapshot.docs) {
-                            doc.reference.update({'area': FieldValue.delete()});
-                          }
-                        });
-                        FirebaseFirestore.instance.collection('areas').doc(snapshot.data!.docs[index].id).delete();
-                      });
-                      
-                    } 
-                  },
-                  icon: Icon(Icons.more_vert),
-                  itemBuilder: (context) {
-                  return [
-                    PopupMenuItemWithIcon(
-                      icon: Icons.delete_outline,
-                      textValue: 'Delete',
-                      color: Colors.red,
+                          // A series of delete operations is required
+                          // If the area is deleted, all the checklists associated with it should be deleted
+                          // If the area is deleted, all the users associated with it should have their area field removed
 
-                    )
-                  ];
-                }),
+                          FirebaseFirestore.instance
+                              .collection("checklists")
+                              .where('area', isEqualTo: areas[index])
+                              .get()
+                              .then((snapshot) {
+                            for (DocumentSnapshot doc in snapshot.docs) {
+                              doc.reference.delete();
+                            }
+                          });
+                          FirebaseFirestore.instance
+                              .collection("users")
+                              .where('area', isEqualTo: areas[index])
+                              .get()
+                              .then((snapshot) {
+                            for (DocumentSnapshot doc in snapshot.docs) {
+                              doc.reference
+                                  .update({'area': FieldValue.delete()});
+                            }
+                          });
+                          FirebaseFirestore.instance
+                              .collection('areas')
+                              .doc(snapshot.data!.docs[index].id)
+                              .delete();
+                        });
+                      }
+                    },
+                    icon: Icon(Icons.more_vert),
+                    itemBuilder: (context) {
+                      return [
+                        PopupMenuItemWithIcon(
+                          icon: Icons.delete_outline,
+                          textValue: 'Delete',
+                          color: Colors.red,
+                        )
+                      ];
+                    }),
                 onTap: () => Navigator.push(
                   context,
                   MaterialPageRoute(
-                    builder: (context) => ChecklistOverviewPage(area: areas[index]),
+                    builder: (context) =>
+                        ChecklistOverviewPage(area: areas[index]),
                   ),
                 ),
               );
@@ -99,7 +110,9 @@ class AreasPage extends StatelessWidget {
         onPressed: () async {
           String? newArea = await _showAddAreaDialog(context);
           if (newArea != null && newArea.trim().isNotEmpty) {
-            FirebaseFirestore.instance.collection('areas').add({'name': newArea.trim()});
+            FirebaseFirestore.instance
+                .collection('areas')
+                .add({'name': newArea.trim()});
           }
         },
         child: const Icon(Icons.add),

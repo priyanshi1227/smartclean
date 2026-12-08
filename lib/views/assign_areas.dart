@@ -1,5 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:soochi/models/user.dart';
 
 class AssignAreasOverviewPage extends StatelessWidget {
@@ -83,7 +83,10 @@ class _AssignAreaPageState extends State<AssignAreaPage> {
               return ListTile(
                 title: Text(area['name']),
                 onTap: () async {
-                  await FirebaseFirestore.instance.collection('users').doc(widget.userId).update({
+                  await FirebaseFirestore.instance
+                      .collection('users')
+                      .doc(widget.userId)
+                      .update({
                     'area': area['name'],
                   });
                   if (context.mounted) {

@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:soochi/utils/cached_data.dart';
 import 'package:intl/intl.dart';
@@ -12,6 +14,8 @@ import 'package:cloudinary_public/cloudinary_public.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
+import 'package:geolocator/geolocator.dart';
+
 import '../dialogs/image_dialog.dart';
 
 class AssignedTasksPage extends StatefulWidget {
@@ -27,26 +31,27 @@ class AssignedTasksPage extends StatefulWidget {
 }
 
 class _AssignedTasksPageState extends State<AssignedTasksPage> {
+  static const bool allowAnyTimeForTesting = true;
+
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final String? currentUserID = FirebaseAuth.instance.currentUser?.uid;
   final ImagePicker _picker = ImagePicker();
 
-  final cloudinary = CloudinaryPublic(dotenv.get('CLOUDINARY_CLOUD_NAME'),
-      dotenv.get('CLOUDINARY_UPLOAD_PRESET'),
-      cache: false);
+  CloudinaryPublic? cloudinary;
 
   String? area;
+  String? loadError;
+
   bool loading = true;
-  String selectedTimeSlot = '';
-  Timer? _stateTimer;
   bool isUploading = false;
   String? isUploadingID;
 
-  // Cache for checklist data
-  List<Map<String, dynamic>> _checklistsCache = [];
-  bool _dataFetched = false;
+  String selectedTimeSlot = '';
 
-  // Define time slots
+  Timer? _stateTimer;
+
+  List<Map<String, dynamic>> _checklistsCache = [];
+
   final List<String> timeSlots = [
     '9-10 AM',
     '10-11 AM',
@@ -54,15 +59,41 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
     '12-1 PM',
     '1-2 PM',
     '2-3 PM',
-    '3-4 PM'
+    '3-4 PM',
   ];
 
   @override
   void initState() {
     super.initState();
-    _initializeData();
+    _initializeCloudinary();
     _setupCurrentTimeSlot();
     _setupStateTimer();
+    _initializeData();
+  }
+
+  void _initializeCloudinary() {
+    try {
+      final cloudName = dotenv.env['CLOUDINARY_CLOUD_NAME'];
+      final uploadPreset = dotenv.env['CLOUDINARY_UPLOAD_PRESET'];
+
+      if (cloudName == null ||
+          cloudName.trim().isEmpty ||
+          uploadPreset == null ||
+          uploadPreset.trim().isEmpty) {
+        debugPrint('Cloudinary configuration missing.');
+        return;
+      }
+
+      cloudinary = CloudinaryPublic(
+        cloudName,
+        uploadPreset,
+        cache: false,
+      );
+
+      debugPrint('Cloudinary initialized.');
+    } catch (e) {
+      debugPrint('Cloudinary initialization error: $e');
+    }
   }
 
   @override
@@ -71,55 +102,98 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
     super.dispose();
   }
 
+  // --------------------------------------------------
+  // INITIALIZE DATA
+  // --------------------------------------------------
+
   Future<void> _initializeData() async {
-    setState(() {
-      loading = true;
-    });
-
-    // First get the area
-    await _setupArea();
-
-    // Then fetch checklists only after we have the area
-    if (area != null) {
-      await _fetchChecklists();
+    if (mounted) {
+      setState(() {
+        loading = true;
+        loadError = null;
+      });
     }
 
-    setState(() {
-      loading = false;
-    });
+    try {
+      await _setupArea();
+
+      if (area != null && area!.trim().isNotEmpty) {
+        await _fetchChecklists();
+      } else {
+        loadError = 'No area assigned to your Supervisor account.';
+      }
+    } catch (e, stackTrace) {
+      debugPrint('Initialization error: $e');
+      debugPrintStack(stackTrace: stackTrace);
+      loadError = 'Unable to load your assigned area: $e';
+    } finally {
+      if (mounted) {
+        setState(() => loading = false);
+      }
+    }
   }
 
-  Future<void> _setupArea() async {
-    // Try to get area from cache first
-    var cachedArea = (await CachedData.getCachedNameRoleAndArea()).$3;
+  // --------------------------------------------------
+  // FETCH AREA
+  // --------------------------------------------------
 
-    if (cachedArea == null) {
-      // Only fetch from Firestore if not in cache
+  Future<void> _setupArea() async {
+    String? fetchedArea;
+
+    if (currentUserID == null) {
+      throw Exception('No Firebase user is logged in.');
+    }
+
+    final userDoc =
+        await _firestore.collection('users').doc(currentUserID).get();
+
+    if (userDoc.exists) {
+      fetchedArea = userDoc.data()?['area']?.toString();
+    }
+
+    if (fetchedArea == null || fetchedArea.trim().isEmpty) {
       final snapshot = await _firestore
-          .collection("users")
-          .where("googleAuthID", isEqualTo: currentUserID)
+          .collection('users')
+          .where('googleAuthID', isEqualTo: currentUserID)
+          .limit(1)
           .get();
 
       if (snapshot.docs.isNotEmpty) {
-        final user = snapshot.docs.first;
-        try {
-          cachedArea = user.get("area");
-          if (cachedArea != null) {
-            CachedData.setArea(cachedArea);
-          }
-        } catch (e) {
-          print("area does not exist for supervisor");
-        }
+        fetchedArea = snapshot.docs.first.data()['area']?.toString();
       }
     }
 
-    setState(() {
-      area = cachedArea;
-    });
+    if (fetchedArea == null || fetchedArea.trim().isEmpty) {
+      try {
+        final cachedData = await CachedData.getCachedNameRoleAndArea();
+        final cachedArea = cachedData.$3;
+
+        if (cachedArea != null && cachedArea.toString().trim().isNotEmpty) {
+          fetchedArea = cachedArea.toString();
+        }
+      } catch (e) {
+        debugPrint('Cache error: $e');
+      }
+    }
+
+    if (fetchedArea != null && fetchedArea.trim().isNotEmpty) {
+      fetchedArea = fetchedArea.trim();
+      CachedData.setArea(fetchedArea);
+    }
+
+    if (mounted) {
+      setState(() {
+        area = fetchedArea;
+      });
+    }
   }
 
+  // --------------------------------------------------
+  // FETCH CHECKLISTS
+  // --------------------------------------------------
+
   Future<void> _fetchChecklists() async {
-    if (area == null) return; // Don't fetch if area is not set
+    if (area == null || area!.trim().isEmpty) return;
 
     try {
       final snapshot = await _firestore
@@ -127,163 +201,250 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
           .where('area', isEqualTo: area)
           .get();
 
-      // Create a new list for cached checklists
-      List<Map<String, dynamic>> newCache = snapshot.docs.map((doc) {
-        Map<String, dynamic> data = doc.data();
-        return {
+      final newCache = snapshot.docs.map((doc) {
+        return <String, dynamic>{
           'id': doc.id,
-          ...data,
+          ...doc.data(),
         };
       }).toList();
 
+      if (!mounted) return;
+
       setState(() {
         _checklistsCache = newCache;
-        _dataFetched = true;
+        loadError = null;
       });
+    } catch (e, stackTrace) {
+      debugPrint('Checklist error: $e');
+      debugPrintStack(stackTrace: stackTrace);
 
-      print("Fetched ${_checklistsCache.length} checklists for area: $area");
-    } catch (error) {
-      print("Error fetching checklists: $error");
-      setState(() {
-        _dataFetched = false;
-      });
+      if (mounted) {
+        setState(() {
+          loadError = 'Could not fetch checklists: $e';
+        });
+      }
     }
   }
 
+  // --------------------------------------------------
+  // TIME SLOTS
+  // --------------------------------------------------
+
   void _setupStateTimer() {
-    // Cancel existing timer if any
     _stateTimer?.cancel();
 
-    // Calculate time until next hour
     final now = DateTime.now();
-    final nextHour = DateTime(now.year, now.month, now.day, now.hour + 1);
-    final timeUntilNextHour = nextHour.difference(now);
+    final nextHour = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      now.hour + 1,
+    );
 
-    // Set up timer for next hour change
-    _stateTimer = Timer(timeUntilNextHour, () {
-      // Refresh the UI when the hour changes
-      setState(() {
-        _setupCurrentTimeSlot();
-      });
+    _stateTimer = Timer(nextHour.difference(now), () {
+      if (!mounted) return;
 
-      // Set up the next timer
+      _setupCurrentTimeSlot();
       _setupStateTimer();
+
+      setState(() {});
     });
   }
 
   void _setupCurrentTimeSlot() {
-    final now = DateTime.now();
-    final hour = now.hour;
+    final hour = DateTime.now().hour;
 
-    // Set the current time slot based on the current hour
-    if (hour >= 9 && hour < 16) {
-      String slot;
-      if (hour == 9)
-        slot = '9-10 AM';
-      else if (hour == 10)
-        slot = '10-11 AM';
-      else if (hour == 11)
-        slot = '11 AM-12 PM';
-      else if (hour == 12)
-        slot = '12-1 PM';
-      else if (hour == 13)
-        slot = '1-2 PM';
-      else if (hour == 14)
-        slot = '2-3 PM';
-      else
-        slot = '3-4 PM';
+    const slots = {
+      9: '9-10 AM',
+      10: '10-11 AM',
+      11: '11 AM-12 PM',
+      12: '12-1 PM',
+      13: '1-2 PM',
+      14: '2-3 PM',
+      15: '3-4 PM',
+    };
 
+    if (mounted && slots.containsKey(hour)) {
       setState(() {
-        selectedTimeSlot = slot;
+        selectedTimeSlot = slots[hour]!;
       });
-    } else if (selectedTimeSlot.isEmpty) {
-      // Default to first time slot if current time is outside working hours
+    } else if (selectedTimeSlot.isEmpty && mounted) {
       setState(() {
         selectedTimeSlot = timeSlots[0];
       });
     }
   }
 
-  // Check if a timeslot is currently active
   bool _isCurrentTimeSlot(String timeSlot) {
     final now = DateTime.now();
+
     final todayDate = DateTime(now.year, now.month, now.day);
-    final selectedDate = DateTime(widget.selectedDate.year,
-        widget.selectedDate.month, widget.selectedDate.day);
+    final selectedDate = DateTime(
+      widget.selectedDate.year,
+      widget.selectedDate.month,
+      widget.selectedDate.day,
+    );
 
     if (todayDate != selectedDate) return false;
 
-    final hour = now.hour;
+    const slots = {
+      '9-10 AM': 9,
+      '10-11 AM': 10,
+      '11 AM-12 PM': 11,
+      '12-1 PM': 12,
+      '1-2 PM': 13,
+      '2-3 PM': 14,
+      '3-4 PM': 15,
+    };
 
-    switch (timeSlot) {
-      case '9-10 AM':
-        return hour == 9;
-      case '10-11 AM':
-        return hour == 10;
-      case '11 AM-12 PM':
-        return hour == 11;
-      case '12-1 PM':
-        return hour == 12;
-      case '1-2 PM':
-        return hour == 13;
-      case '2-3 PM':
-        return hour == 14;
-      case '3-4 PM':
-        return hour == 15;
-      default:
-        return false;
-    }
+    return slots[timeSlot] == now.hour;
   }
 
-  // Convert timeslot to hour range for database queries
   int _getStartHourFromTimeSlot(String timeSlot) {
-    switch (timeSlot) {
-      case '9-10 AM':
-        return 9;
-      case '10-11 AM':
-        return 10;
-      case '11 AM-12 PM':
-        return 11;
-      case '12-1 PM':
-        return 12;
-      case '1-2 PM':
-        return 13;
-      case '2-3 PM':
-        return 14;
-      case '3-4 PM':
-        return 15;
-      default:
-        return 9; // Default to 9 AM
+    const slots = {
+      '9-10 AM': 9,
+      '10-11 AM': 10,
+      '11 AM-12 PM': 11,
+      '12-1 PM': 12,
+      '1-2 PM': 13,
+      '2-3 PM': 14,
+      '3-4 PM': 15,
+    };
+
+    return slots[timeSlot] ?? 9;
+  }
+
+  // --------------------------------------------------
+  // GPS
+  // --------------------------------------------------
+
+  Future<Position?> _getCurrentLocation() async {
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+
+      if (!serviceEnabled) {
+        throw Exception('Enable location services in Chrome.');
+      }
+
+      LocationPermission permission = await Geolocator.checkPermission();
+
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        throw Exception(
+          'Allow location access in Chrome site settings.',
+        );
+      }
+
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 20),
+        ),
+      );
+
+      debugPrint('GPS: ${position.latitude}, ${position.longitude}');
+
+      return position;
+    } catch (e) {
+      debugPrint('GPS error: $e');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Location error: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+
+      return null;
     }
   }
 
-  // Compress the image and return the compressed file
-  Future<dynamic> _compressImage(dynamic fileInput) async {
-    // Web implementation
-    if (fileInput is XFile) {
-      try {
-        XFile file = fileInput;
-        final result = await FlutterImageCompress.compressWithList(
-            (await file.readAsBytes()),
-            quality: 60,
-            minWidth: 200,
-            minHeight: 200,
-            format: CompressFormat.jpeg);
+  // --------------------------------------------------
+  // PHOTO PICKER
+  // --------------------------------------------------
 
-        return result;
-      } catch (e) {
-        print('Error compressing image: $e');
+  Future<XFile?> _takePhoto() async {
+    try {
+      debugPrint('Opening photo picker...');
+
+      // Chrome desktop uses gallery/file picker.
+      // Mobile devices use the camera.
+      final image = await _picker.pickImage(
+        source: kIsWeb ? ImageSource.gallery : ImageSource.camera,
+        imageQuality: 80,
+      );
+
+      if (image == null) {
+        debugPrint('Photo selection cancelled.');
+
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('No photo selected. Please try again.'),
+            ),
+          );
+        }
+
         return null;
       }
-    } else if (fileInput is File) {
-      try {
-        File file = fileInput;
+
+      debugPrint('Selected photo: ${image.name}');
+      return image;
+    } catch (e, stackTrace) {
+      debugPrint('Photo picker error: $e');
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Unable to select photo: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+
+      return null;
+    }
+  }
+
+  // --------------------------------------------------
+  // IMAGE COMPRESSION
+  // --------------------------------------------------
+
+  Future<dynamic> _compressImage(dynamic fileInput) async {
+    try {
+      if (kIsWeb && fileInput is XFile) {
+        return await fileInput.readAsBytes();
+      }
+
+      if (fileInput is XFile) {
+        final bytes = await fileInput.readAsBytes();
+
+        return await FlutterImageCompress.compressWithList(
+          bytes,
+          quality: 60,
+          minWidth: 1024,
+          minHeight: 1024,
+          format: CompressFormat.jpeg,
+        );
+      }
+
+      if (fileInput is File) {
         final directory = await getTemporaryDirectory();
+
         final targetPath = path.join(
-            directory.path, '${DateTime.now().millisecondsSinceEpoch}.jpg');
+          directory.path,
+          '${DateTime.now().millisecondsSinceEpoch}.jpg',
+        );
 
         final result = await FlutterImageCompress.compressAndGetFile(
-          file.absolute.path,
+          fileInput.absolute.path,
           targetPath,
           quality: 70,
           minWidth: 1024,
@@ -291,491 +452,482 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
         );
 
         return result != null ? File(result.path) : null;
-      } catch (e) {
-        print('Error compressing image: $e');
-        return null;
       }
-    } else {
-      print("Unsupported image type");
-      return null;
+    } catch (e) {
+      debugPrint('Image compression error: $e');
     }
+
+    return null;
   }
 
-  // Upload image to Cloudinary
-  Future<String?> _uploadImageToCloudinary(dynamic imageFile) async {
-    late dynamic compressedData;
-    CloudinaryResponse? response;
-    try {
-    compressedData = await _compressImage(imageFile);
-    } catch (e) {
-      print('Error compressing image: $e');
+  // --------------------------------------------------
+  // CLOUDINARY UPLOAD
+  // --------------------------------------------------
+
+  Future<String?> _uploadImageToCloudinary(XFile imageFile) async {
+    if (cloudinary == null) {
+      debugPrint('Cloudinary is not configured.');
       return null;
     }
 
     try {
-      if (imageFile is XFile) {
-        
-        if (compressedData == null) return null;
+      final compressedData = await _compressImage(imageFile);
 
-        if (compressedData is Uint8List) {
-          response = await cloudinary.uploadFile(
-            CloudinaryFile.fromBytesData(
-              identifier: 'image_${DateTime.now().millisecondsSinceEpoch}.jpg',
-              compressedData,
-              resourceType: CloudinaryResourceType.Image,
-              folder: 'soochi',
-            ),
-          );
-        } else {
-          return null;
-        }
-      } else if (imageFile is File) {
-        
-        File compressedFile = compressedData;
-        final fileSize = await compressedFile.length();
-        print(
-            'Compressed image size: ${(fileSize / 1024).toStringAsFixed(2)} KB');
+      if (compressedData == null) return null;
 
-        response = await cloudinary.uploadFile(
-          CloudinaryFile.fromFile(
-            compressedFile.path,
+      final identifier = 'image_${DateTime.now().millisecondsSinceEpoch}.jpg';
+
+      late CloudinaryResponse response;
+
+      if (imageFile is XFile && compressedData is Uint8List) {
+        response = await cloudinary!.uploadFile(
+          CloudinaryFile.fromBytesData(
+            compressedData,
+            identifier: identifier,
             resourceType: CloudinaryResourceType.Image,
             folder: 'soochi',
           ),
         );
       } else {
-        print("Unsupported image");
+        debugPrint('Unsupported image data type.');
+        return null;
       }
 
-      // Return the secure URL
-      return response?.secureUrl;
-    } catch (e) {
-      print('Error uploading to Cloudinary: $e');
+      debugPrint('Cloudinary URL: ${response.secureUrl}');
+      return response.secureUrl;
+    } catch (e, stackTrace) {
+      debugPrint('Cloudinary upload error: $e');
+      debugPrintStack(stackTrace: stackTrace);
       return null;
     }
   }
 
-  // Take a photo using the camera
-  Future<XFile?> _takePhoto() async {
+  // --------------------------------------------------
+  // TASK STATE
+  // --------------------------------------------------
+
+  Future<void> _toggleState(
+    String checklistId,
+    String currentState,
+  ) async {
+    // A completed task is locked. It must not be changed back to Not Clean
+    // by tapping the status badge again.
+    if (currentState == 'clean') {
+      debugPrint('TASK LOCKED: $checklistId is already completed.');
+      return;
+    }
+
+    // Prevent double taps while a transition, photo selection, upload,
+    // or Firestore write is in progress.
+    if (isUploading) return;
+
+    debugPrint('TASK TAP: id=$checklistId, currentState=$currentState');
+
+    if (mounted) {
+      setState(() {
+        isUploading = true;
+        isUploadingID = checklistId;
+      });
+    }
+
     try {
-      final XFile? photo = await _picker.pickImage(
-        source: ImageSource.camera,
-        preferredCameraDevice: CameraDevice.rear,
-        imageQuality: 80,
-      );
+      String newState;
+      String? imageUrl;
+      Position? position;
 
-      return photo;
-    } catch (e) {
-      print('Error taking photo: $e');
-      return null;
-    }
-  }
-
-  // Handle the state toggle with image upload requirement for "clean" state
-  Future<void> _toggleState(String checklistId, String currentState) async {
-    // Determine the next state
-    String newState;
-    String? imageUrl;
-
-    switch (currentState) {
-      case "notClean":
-        newState = "inProgress";
-        break;
-      case "inProgress":
-        // For transitioning to "clean" state, we need to capture an image first
-        setState(() {
-          isUploading = true;
-          isUploadingID = checklistId;
-        });
-
-        // Take a photo
+      if (currentState == 'notClean') {
+        // First tap marks the task as started.
+        newState = 'inProgress';
+      } else if (currentState == 'inProgress') {
+        // Second tap requires photo evidence, GPS, and Cloudinary upload.
+        debugPrint('COMPLETION STEP 1: opening photo picker');
         final imageFile = await _takePhoto();
+        debugPrint('COMPLETION STEP 2: photo=${imageFile?.name}');
 
-        // If no image was taken, cancel the operation
         if (imageFile == null) {
-          setState(() {
-            isUploading = false;
-            isUploadingID = null;
-          });
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text("Photo required to mark as clean")),
-            );
-          }
-
+          debugPrint('Completion cancelled: no photo selected.');
           return;
         }
 
-        // Upload the image to Cloudinary
+        debugPrint('COMPLETION STEP 3: requesting GPS');
+        position = await _getCurrentLocation();
+        debugPrint('COMPLETION STEP 4: GPS=$position');
+
+        if (position == null) {
+          debugPrint('Completion stopped: GPS location unavailable.');
+          return;
+        }
+
+        if (cloudinary == null) {
+          throw Exception(
+            'Cloudinary is not configured. Check CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET in .env.',
+          );
+        }
+
+        debugPrint('COMPLETION STEP 5: starting Cloudinary upload');
         imageUrl = await _uploadImageToCloudinary(imageFile);
+        debugPrint('COMPLETION STEP 6: Cloudinary URL=$imageUrl');
 
-        // If upload failed, show error and cancel
-        if (imageUrl == null) {
-          setState(() {
-            isUploading = false;
-            isUploadingID = null;
-          });
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                  content: Text("Failed to upload image. Please try again.")),
-            );
-          }
-
-          return;
+        if (imageUrl == null || imageUrl.isEmpty) {
+          throw Exception(
+            'Cloudinary upload failed. Check the unsigned upload preset and browser console.',
+          );
         }
 
-        newState = "clean";
+        newState = 'clean';
+      } else {
+        // Unknown states should not silently reset a task.
+        debugPrint('Unknown task state "$currentState" for $checklistId.');
+        return;
+      }
+
+      final Map<String, dynamic> stateData = {
+        'timestamp': Timestamp.now(),
+        'state': newState,
+        'userID': currentUserID,
+      };
+
+      if (newState == 'clean' && imageUrl != null && position != null) {
+        stateData['imageUrl'] = imageUrl;
+        stateData['latitude'] = position.latitude;
+        stateData['longitude'] = position.longitude;
+        stateData['locationAccuracy'] = position.accuracy;
+      }
+
+      debugPrint('FIRESTORE: saving state=$newState for $checklistId');
+      await _firestore.collection('checklists').doc(checklistId).update({
+        'states': FieldValue.arrayUnion([stateData]),
+      });
+
+      // Refresh while the task is still locked against additional taps.
+      await _fetchChecklists();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              newState == 'clean'
+                  ? 'Task completed. Photo and location saved.'
+                  : 'Task marked In Progress.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e, stackTrace) {
+      debugPrint('TASK UPDATE ERROR: $e');
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not update task: $e'),
+            backgroundColor: Colors.red,
+            duration: const Duration(seconds: 6),
+          ),
+        );
+      }
+
+      // Re-read the document in case the write succeeded but refresh failed.
+      await _fetchChecklists();
+    } finally {
+      if (mounted) {
         setState(() {
           isUploading = false;
           isUploadingID = null;
         });
-        break;
-      default:
-        newState = "notClean";
-        break;
-    }
-
-    // Create timestamp for the current time
-    final timestamp = Timestamp.now();
-
-    try {
-      // Create state update data
-      Map<String, dynamic> stateData = {
-        'timestamp': timestamp,
-        'state': newState,
-      };
-
-      // Add image URL if we have one
-      if (imageUrl != null) {
-        stateData['imageUrl'] = imageUrl;
       }
-
-      // Update local cache first for immediate UI response
-      int index =
-          _checklistsCache.indexWhere((item) => item['id'] == checklistId);
-      if (index != -1) {
-        if (!_checklistsCache[index].containsKey('states')) {
-          _checklistsCache[index]['states'] = [];
-        }
-
-        (_checklistsCache[index]['states'] as List).add(stateData);
-
-        // Update UI
-        setState(() {});
-      }
-
-      // Then update Firestore
-      await _firestore.collection('checklists').doc(checklistId).update({
-        'states': FieldValue.arrayUnion([stateData])
-      });
-
-      print(
-          "State updated successfully to $newState${imageUrl != null ? ' with image' : ''}");
-    } catch (error) {
-      print("Failed to update state: $error");
-
-      // Roll back the local change if Firestore update fails
-      _fetchChecklists();
     }
   }
 
-  // Get the current state of a checklist based on the selected date and timeslot
+  // --------------------------------------------------
+  // GET STATE FOR SELECTED SLOT
+  // --------------------------------------------------
+
+  Map<String, dynamic>? _getLatestStateData(
+    Map<String, dynamic> checklist,
+  ) {
+    final rawStates = checklist['states'];
+    if (rawStates is! List) return null;
+
+    late final DateTime rangeStart;
+    late final DateTime rangeEnd;
+
+    if (allowAnyTimeForTesting) {
+      // In testing mode, include every state saved on the selected date.
+      // This prevents updates made outside the normal 9 AM–4 PM slots
+      // from being hidden by the one-hour slot filter.
+      rangeStart = DateTime(
+        widget.selectedDate.year,
+        widget.selectedDate.month,
+        widget.selectedDate.day,
+      );
+      rangeEnd = rangeStart.add(const Duration(days: 1));
+    } else {
+      final startHour = _getStartHourFromTimeSlot(selectedTimeSlot);
+      rangeStart = DateTime(
+        widget.selectedDate.year,
+        widget.selectedDate.month,
+        widget.selectedDate.day,
+        startHour,
+      );
+      rangeEnd = rangeStart.add(const Duration(hours: 1));
+    }
+
+    Map<String, dynamic>? latestState;
+    DateTime? latestDateTime;
+
+    for (final entry in rawStates) {
+      if (entry is! Map) continue;
+
+      final timestamp = entry['timestamp'];
+      if (timestamp is! Timestamp) continue;
+
+      final dateTime = timestamp.toDate();
+      if (dateTime.isBefore(rangeStart) || !dateTime.isBefore(rangeEnd)) {
+        continue;
+      }
+
+      if (latestDateTime == null || dateTime.isAfter(latestDateTime)) {
+        latestDateTime = dateTime;
+        latestState = Map<String, dynamic>.from(entry);
+      }
+    }
+
+    return latestState;
+  }
+
   String _getCurrentState(Map<String, dynamic> checklist) {
-    if (!checklist.containsKey('states') || !(checklist['states'] is List)) {
-      return "notClean"; // Default to "notClean" instead of "clean"
-    }
+    final state = _getLatestStateData(checklist)?['state'];
 
-    List states = checklist['states'];
-    if (states.isEmpty) {
-      return "notClean";
-    }
-
-    // Get the hour range for the selected time slot
-    int startHour = _getStartHourFromTimeSlot(selectedTimeSlot);
-    DateTime slotStartTime = DateTime(widget.selectedDate.year,
-        widget.selectedDate.month, widget.selectedDate.day, startHour);
-    DateTime slotEndTime = slotStartTime.add(Duration(hours: 1));
-
-    // Find the most recent state update within the selected time slot
-    dynamic latestState;
-    Timestamp latestTimestamp = Timestamp.fromDate(DateTime(1970));
-
-    for (var stateEntry in states) {
-      if (stateEntry['timestamp'] is Timestamp) {
-        Timestamp stateTimestamp = stateEntry['timestamp'];
-        DateTime stateDateTime = stateTimestamp.toDate();
-
-        // Check if the state update is within the selected time slot
-        if (stateDateTime.isAfter(slotStartTime) &&
-            stateDateTime.isBefore(slotEndTime) &&
-            stateTimestamp.compareTo(latestTimestamp) > 0) {
-          latestTimestamp = stateTimestamp;
-          latestState = stateEntry;
-        }
-      }
-    }
-
-    return latestState != null ? latestState['state'] : "notClean";
+    return state is String ? state : 'notClean';
   }
 
-  // Get the image URL if available for the current state
   String? _getCurrentImageUrl(Map<String, dynamic> checklist) {
-    if (!checklist.containsKey('states') || !(checklist['states'] is List)) {
-      return null;
-    }
+    final imageUrl = _getLatestStateData(checklist)?['imageUrl'];
 
-    List states = checklist['states'];
-    if (states.isEmpty) {
-      return null;
-    }
-
-    // Get the hour range for the selected time slot
-    int startHour = _getStartHourFromTimeSlot(selectedTimeSlot);
-    DateTime slotStartTime = DateTime(widget.selectedDate.year,
-        widget.selectedDate.month, widget.selectedDate.day, startHour);
-    DateTime slotEndTime = slotStartTime.add(Duration(hours: 1));
-
-    // Find the most recent state update within the selected time slot
-    dynamic latestState;
-    Timestamp latestTimestamp = Timestamp.fromDate(DateTime(1970));
-
-    for (var stateEntry in states) {
-      if (stateEntry['timestamp'] is Timestamp) {
-        Timestamp stateTimestamp = stateEntry['timestamp'];
-        DateTime stateDateTime = stateTimestamp.toDate();
-
-        // Check if the state update is within the selected time slot
-        if (stateDateTime.isAfter(slotStartTime) &&
-            stateDateTime.isBefore(slotEndTime) &&
-            stateTimestamp.compareTo(latestTimestamp) > 0) {
-          latestTimestamp = stateTimestamp;
-          latestState = stateEntry;
-        }
-      }
-    }
-
-    return latestState != null && latestState.containsKey('imageUrl')
-        ? latestState['imageUrl']
-        : null;
+    return imageUrl is String ? imageUrl : null;
   }
 
-  // Check if a state can be toggled based on date and time
-  bool _canToggleState() {
-    final now = DateTime.now();
-    final todayDate = DateTime(now.year, now.month, now.day);
-    final selectedDate = DateTime(widget.selectedDate.year,
-        widget.selectedDate.month, widget.selectedDate.day);
+  // --------------------------------------------------
+  // BUTTON ENABLEMENT
+  // --------------------------------------------------
 
-    // Can only toggle if it's today and the current timeslot
+  bool _canToggleState() {
+    if (allowAnyTimeForTesting) return true;
+
+    final now = DateTime.now();
+
+    final todayDate = DateTime(now.year, now.month, now.day);
+
+    final selectedDate = DateTime(
+      widget.selectedDate.year,
+      widget.selectedDate.month,
+      widget.selectedDate.day,
+    );
+
     return todayDate == selectedDate && _isCurrentTimeSlot(selectedTimeSlot);
   }
 
-  // Get color for state indicator
+  // --------------------------------------------------
+  // COLORS
+  // --------------------------------------------------
+
   Color _getStateColor(String state) {
     switch (state) {
-      case "clean":
+      case 'clean':
         return Colors.green;
-      case "inProgress":
+      case 'inProgress':
         return Colors.orange;
-      case "notClean":
+      case 'notClean':
         return Colors.red;
       default:
         return Colors.grey;
     }
   }
 
+  // --------------------------------------------------
+  // CHECKLIST UI
+  // --------------------------------------------------
+
   Widget _buildChecklistList() {
     if (_checklistsCache.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.assignment_outlined,
-                size: 64, color: Colors.orange.shade300),
-            const SizedBox(height: 16),
-            Text(
-              'No checklists assigned yet',
-              style: TextStyle(
-                fontSize: 16,
-                color: Colors.orange.shade800,
-                fontWeight: FontWeight.w500,
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.assignment_outlined,
+                size: 64,
+                color: Colors.orange.shade300,
               ),
-            ),
-          ],
+              const SizedBox(height: 16),
+              Text(
+                'No checklists assigned yet',
+                style: TextStyle(
+                  fontSize: 16,
+                  color: Colors.orange.shade800,
+                  fontWeight: FontWeight.w500,
+                ),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Area: ${area ?? "Not assigned"}',
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                onPressed: _fetchChecklists,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh'),
+              ),
+            ],
+          ),
         ),
       );
     }
 
     return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(16),
       itemCount: _checklistsCache.length,
       itemBuilder: (context, index) {
-        var checklistData = _checklistsCache[index];
-        String checklistId = checklistData['id'];
-        String currentState = _getCurrentState(checklistData);
-        String? imageUrl = _getCurrentImageUrl(checklistData);
-        bool canToggle = _canToggleState();
+        final checklistData = _checklistsCache[index];
+
+        final checklistId = checklistData['id'].toString();
+        final currentState = _getCurrentState(checklistData);
+        final imageUrl = _getCurrentImageUrl(checklistData);
+
+        final canToggle = _canToggleState();
+
+        final uploadingThisTask = isUploading && isUploadingID == checklistId;
 
         return Card(
           elevation: 2,
           margin: const EdgeInsets.only(bottom: 16),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: Colors.orange.shade900, width: 1),
+            side: BorderSide(
+              color: Colors.orange.shade900,
+              width: 1,
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    Icon(Icons.list_alt, color: Colors.orange.shade700),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            checklistData['name'] ?? 'Unnamed Checklist',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.orange.shade800,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Area: ${checklistData['area'] ?? 'Unassigned'}',
-                            style: TextStyle(
-                              fontSize: 14,
-                              color: Colors.orange.shade600,
-                            ),
-                          ),
-                          if (checklistData['latitude'] != null &&
-                              checklistData['longitude'] != null)
-                            Text(
-                              'Location: ${checklistData['latitude']}, ${checklistData['longitude']}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.orange.shade500,
-                              ),
-                            ),
-                        ],
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.list_alt,
+                  color: Colors.orange.shade700,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        checklistData['name']?.toString() ??
+                            'Unnamed Checklist',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.orange.shade800,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Area: ${checklistData['area'] ?? 'Unassigned'}',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: Colors.orange.shade600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (imageUrl != null && imageUrl.isNotEmpty)
+                  GestureDetector(
+                    onTap: () => showImageDialog(context, imageUrl),
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Icon(
+                        Icons.photo,
+                        color: Colors.orange.shade700,
                       ),
                     ),
-                    Row(
-                      children: [
-                        // Image preview button if image is available
-                        if (imageUrl != null)
-                          GestureDetector(
-                            onTap: () {
-                              showImageDialog(context, imageUrl);
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.all(8),
-                              margin: const EdgeInsets.only(right: 8),
-                              decoration: BoxDecoration(
-                                color: Colors.grey.shade200,
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: Colors.grey.shade400),
-                              ),
-                              child: Icon(
-                                Icons.photo,
-                                color: Colors.orange.shade700,
-                                size: 20,
-                              ),
-                            ),
-                          ),
-                        // State indicator/toggler
-                        GestureDetector(
-                          onTap: canToggle &&
-                                  !isUploading &&
-                                  (isUploadingID != checklistId)
-                              ? () {
-                                  _toggleState(checklistId, currentState);
-                                }
-                              : null,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: isUploading && isUploadingID == checklistId
-                                  ? Colors.grey
-                                  : canToggle
-                                      ? _getStateColor(currentState)
-                                      : _getStateColor(currentState)
-                                          .withOpacity(0.3),
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(
-                                color:
-                                    isUploading && isUploadingID == checklistId
-                                        ? Colors.grey.shade600
-                                        : canToggle
-                                            ? _getStateColor(currentState)
-                                                .withOpacity(0.7)
-                                            : Colors.grey,
-                                width: 1,
-                              ),
-                            ),
-                            child: isUploading && isUploadingID == checklistId
-                                ? Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      SizedBox(
-                                        height: 16,
-                                        width: 16,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          valueColor:
-                                              AlwaysStoppedAnimation<Color>(
-                                                  Colors.white),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      const Text(
-                                        "Uploading...",
-                                        style: TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                    ],
-                                  )
-                                : Text(
-                                    currentState == 'notClean'
-                                        ? "Not Clean"
-                                        : currentState == "inProgress"
-                                            ? "In Progress"
-                                            : "Clean",
-                                    style: TextStyle(
-                                      color: canToggle
-                                          ? Colors.white
-                                          : Colors.white.withOpacity(0.7),
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                          ),
-                        ),
-                      ],
+                  ),
+                GestureDetector(
+                  onTap: canToggle && !isUploading && currentState != 'clean'
+                      ? () => _toggleState(checklistId, currentState)
+                      : null,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
                     ),
-                  ],
+                    decoration: BoxDecoration(
+                      color: uploadingThisTask
+                          ? Colors.grey
+                          : canToggle
+                              ? _getStateColor(currentState)
+                              : _getStateColor(currentState).withOpacity(0.3),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: _getStateColor(currentState),
+                      ),
+                    ),
+                    child: uploadingThisTask
+                        ? const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                height: 16,
+                                width: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    Colors.white,
+                                  ),
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              Text(
+                                'Uploading...',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                            ],
+                          )
+                        : Text(
+                            currentState == 'notClean'
+                                ? 'Not Clean'
+                                : currentState == 'inProgress'
+                                    ? 'In Progress'
+                                    : 'Completed',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
     );
   }
 
+  // --------------------------------------------------
+  // MAIN UI
+  // --------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
-    String dateFormatted =
-        DateFormat('MMM d, yyyy').format(widget.selectedDate);
+    final dateFormatted = DateFormat('MMM d, yyyy').format(widget.selectedDate);
 
     return Scaffold(
       appBar: AppBar(
@@ -817,8 +969,7 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Row(
                 children: timeSlots.map((slot) {
-                  bool isSelected = selectedTimeSlot == slot;
-                  bool isCurrentSlot = _isCurrentTimeSlot(slot);
+                  final isSelected = selectedTimeSlot == slot;
 
                   return Padding(
                     padding: const EdgeInsets.only(right: 8),
@@ -859,29 +1010,72 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
             Expanded(
               child: Center(
                 child: CircularProgressIndicator(
-                  valueColor:
-                      AlwaysStoppedAnimation<Color>(Colors.orange.shade700),
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    Colors.orange.shade700,
+                  ),
                 ),
               ),
             )
-          else if (area == null)
+          else if (area == null || area!.isEmpty)
             Expanded(
               child: Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.error_outline,
-                        size: 64, color: Colors.orange.shade300),
-                    const SizedBox(height: 16),
-                    Text(
-                      'No area assigned',
-                      style: TextStyle(
-                        fontSize: 16,
-                        color: Colors.orange.shade800,
-                        fontWeight: FontWeight.w500,
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.error_outline,
+                        size: 64,
+                        color: Colors.orange.shade300,
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 16),
+                      Text(
+                        loadError ?? 'No area assigned',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: Colors.orange.shade800,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        onPressed: _initializeData,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Try Again'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (loadError != null && _checklistsCache.isEmpty)
+            Expanded(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        size: 56,
+                        color: Colors.red,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        loadError!,
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        onPressed: _fetchChecklists,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             )
@@ -899,10 +1093,10 @@ class _AssignedTasksPageState extends State<AssignedTasksPage> {
   }
 }
 
-// Extension to check if a DateTime is today
 extension DateTimeExtension on DateTime {
   bool isToday() {
     final now = DateTime.now();
+
     return year == now.year && month == now.month && day == now.day;
   }
 }
